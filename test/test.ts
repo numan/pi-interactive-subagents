@@ -1935,6 +1935,30 @@ describe("tool registration", () => {
     assert.equal(autoExitSchema.type, "boolean");
     assert.match(autoExitSchema.description, /Defaults to true/);
   });
+
+  it("keeps spawn tool prompt snippets short and the no-polling contract in the description", () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+
+    for (const name of ["subagent", "subagent_resume", "subagent_interrupt", "subagents_list"]) {
+      const tool = registeredTools.find((registered) => registered.name === name);
+      assert.ok(tool, `expected ${name} tool to be registered`);
+      assert.ok(
+        tool.promptSnippet.length <= 100,
+        `${name} promptSnippet repeats in every system prompt and must stay one short line`,
+      );
+    }
+
+    for (const name of ["subagent", "subagent_resume"]) {
+      const tool = registeredTools.find((registered) => registered.name === name);
+      assert.match(tool.description, /returns immediately/i);
+      assert.match(tool.description, /poll/i);
+    }
+
+    const subagentTool = registeredTools.find((registered) => registered.name === "subagent");
+    assert.match(subagentTool.description, /subagents_list/);
+    assert.match(subagentTool.description, /output contract/i);
+  });
 });
 
 describe("extension session lifecycle", () => {

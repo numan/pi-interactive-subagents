@@ -15,6 +15,30 @@ export const TASK_LIFECYCLE_GUIDANCE =
   "Do not claim completion while required work or nested agent results are outstanding. " +
   PARENT_HELP_GUIDANCE + " " + LOCAL_WAIT_GUIDANCE;
 
+export const ASYNC_RESULT_GUIDANCE =
+  "The call returns immediately with only an acknowledgement. " +
+  "When the sub-agent finishes, the harness delivers its result as a steer message that starts a new turn, so there is nothing to poll: " +
+  "don't write polling loops, sleep or wait commands, or tail or watch scripts, don't re-read session or log files, " +
+  "and don't call subagents_list or another tool to check status. " +
+  "Don't state or summarize results before they arrive. " +
+  "After the call, end your turn or work on other independent tasks, including more sub-agents in parallel.";
+
+export const DELEGATION_GUIDANCE = [
+  "Delegate substantial independent investigations when parallelism, specialist judgment, or reduced parent context justifies the coordination cost. " +
+    "Reuse current evidence. Keep small or tightly coupled work local; don't introduce a planning workflow for ordinary small fixes unless requested. " +
+    "Use subagents_list to discover available agents.",
+  "Give each sub-agent one clear job, relevant context, an explicit output contract, and only the tools it needs. " +
+    "Parallelize read-heavy independent work; avoid parallel writes to shared files.",
+  [
+    "When sub-agent results are required:",
+    "- track each required result",
+    "- don't synthesize or answer finally until all have returned",
+    "- inspect artifacts needed for integration or to resolve specific concerns",
+    "- if no independent work remains, end the turn with a brief waiting note",
+    "- recover explicitly if a required agent exits without its expected result",
+  ].join("\n"),
+].join("\n\n");
+
 export function formatCallerPingResumeGuidance(sessionPath: string): string {
   const resumeArgs = JSON.stringify({ sessionPath, message: "<guidance for the child>" });
   return "This child exited after requesting help. Resolve the request, then use " +
