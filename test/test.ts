@@ -1262,6 +1262,101 @@ describe("subagent discovery", () => {
     );
   });
 
+  it("loads available-skills from frontmatter", async () => {
+    await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+      writeAgentFile(
+        projectAgentsDir,
+        "available-skills-test-agent",
+        [
+          "name: available-skills-test-agent",
+          "model: anthropic/test-available-skills",
+          "available-skills: commit, testing-strategy",
+        ].join("\n"),
+      );
+      writeAgentFile(
+        projectAgentsDir,
+        "all-skills-test-agent",
+        ["name: all-skills-test-agent", "model: anthropic/test-all-skills"].join("\n"),
+      );
+
+      assert.equal(
+        testApi.loadAgentDefaults("available-skills-test-agent")?.availableSkills,
+        "commit, testing-strategy",
+      );
+      assert.equal(testApi.loadAgentDefaults("all-skills-test-agent")?.availableSkills, undefined);
+    });
+  });
+
+  describe("resolveSubagentSkillPaths", () => {
+    const skillCommand = (name: string, scope = "user") => ({
+      name: `skill:${name}`,
+      source: "skill",
+      sourceInfo: { path: `/skills/${name}/SKILL.md`, scope },
+    });
+    const commands = [
+      { name: "plan", source: "extension", sourceInfo: { path: "/ext/plan.ts", scope: "user" } },
+      skillCommand("commit"),
+      skillCommand("code-reviewer"),
+      skillCommand("testing-strategy"),
+      skillCommand("unrelated"),
+    ];
+
+    it("leaves skill discovery unrestricted without available-skills", () => {
+      assert.equal(
+        testApi.resolveSubagentSkillPaths({ effectiveSkills: "code-reviewer", commands }),
+        null,
+      );
+    });
+
+    it("limits the child to auto-loaded and listed skills", () => {
+      assert.deepEqual(
+        testApi.resolveSubagentSkillPaths({
+          availableSkills: "testing-strategy, commit, code-reviewer, not-installed",
+          effectiveSkills: "code-reviewer",
+          commands,
+        }),
+        [
+          "/skills/code-reviewer/SKILL.md",
+          "/skills/testing-strategy/SKILL.md",
+          "/skills/commit/SKILL.md",
+        ],
+      );
+    });
+
+    it("treats none as an empty list", () => {
+      assert.deepEqual(testApi.resolveSubagentSkillPaths({ availableSkills: "none", commands }), []);
+      assert.deepEqual(
+        testApi.resolveSubagentSkillPaths({
+          availableSkills: "none",
+          effectiveSkills: "code-reviewer",
+          commands,
+        }),
+        ["/skills/code-reviewer/SKILL.md"],
+      );
+    });
+
+    it("keeps project skills available", () => {
+      assert.deepEqual(
+        testApi.resolveSubagentSkillPaths({
+          availableSkills: "commit",
+          commands: [...commands, skillCommand("project-design", "project")],
+        }),
+        ["/skills/commit/SKILL.md", "/skills/project-design/SKILL.md"],
+      );
+    });
+
+    it("stays unrestricted when an auto-loaded skill cannot be located", () => {
+      assert.equal(
+        testApi.resolveSubagentSkillPaths({
+          availableSkills: "commit",
+          effectiveSkills: "not-installed",
+          commands,
+        }),
+        null,
+      );
+    });
+  });
+
   it("lists visible agents from discovery", async () => {
     await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
       writeAgentFile(

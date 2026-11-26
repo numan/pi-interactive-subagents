@@ -148,6 +148,7 @@ interface AgentDefaults {
   model?: string;
   tools?: string;
   skills?: string;
+  availableSkills?: string;
   thinking?: string;
   denyTools?: string;
   spawning?: boolean;
@@ -253,6 +254,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
           ? "append"
           : undefined,
     skills: getFrontmatterValue(frontmatter, "skill") ?? getFrontmatterValue(frontmatter, "skills"),
+    availableSkills: getFrontmatterValue(frontmatter, "available-skills"),
     thinking: getFrontmatterValue(frontmatter, "thinking"),
     denyTools: getFrontmatterValue(frontmatter, "deny-tools"),
     spawning: parseOptionalBoolean(getFrontmatterValue(frontmatter, "spawning")),
@@ -778,6 +780,58 @@ function buildSubagentToolAllowlist(effectiveTools?: string, completionMode: Com
   return [...allow].join(",");
 }
 
+/** The subset of a `pi.getCommands()` entry needed to locate skills. */
+interface SkillCommand {
+  name: string;
+  source: string;
+  sourceInfo: { path: string; scope: string };
+}
+
+/**
+ * Resolve the SKILL.md paths a child may load when its agent sets `available-skills`.
+ *
+ * Without the field the child discovers every skill and this returns null. With
+ * it, the child gets the listed skills, the agent's auto-loaded `skills`, and
+ * project skills, which keeps the rest of the user's skill library out of its
+ * system prompt. `none` lists no skills, and listed names that are not
+ * installed are skipped.
+ *
+ * A restricted child cannot expand `/skill:name` for a skill it did not load,
+ * so the child stays unrestricted when an auto-loaded skill cannot be located.
+ */
+function resolveSubagentSkillPaths(params: {
+  availableSkills?: string;
+  effectiveSkills?: string;
+  commands: SkillCommand[];
+}): string[] | null {
+  if (params.availableSkills === undefined) return null;
+
+  const names = (list?: string) =>
+    (list ?? "")
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean);
+  const skillCommands = params.commands.filter((command) => command.source === "skill");
+  const pathByName = new Map(
+    skillCommands.map((command) => [command.name.replace(/^skill:/, ""), command.sourceInfo.path]),
+  );
+
+  const autoLoaded = names(params.effectiveSkills);
+  if (autoLoaded.some((name) => !pathByName.has(name))) return null;
+
+  const listed = names(params.availableSkills).filter((name) => name !== "none");
+  const projectPaths = skillCommands
+    .filter((command) => command.sourceInfo.scope === "project")
+    .map((command) => command.sourceInfo.path);
+
+  return [
+    ...new Set([
+      ...[...autoLoaded, ...listed].flatMap((name) => pathByName.get(name) ?? []),
+      ...projectPaths,
+    ]),
+  ];
+}
+
 function buildPiPromptArgs(params: {
   effectiveSkills?: string;
   taskDelivery: "direct" | "artifact";
@@ -1015,6 +1069,7 @@ export const __test__ = {
   resolveForkFromEntryId,
   resolveEffectiveInteractive,
   buildSubagentToolAllowlist,
+  resolveSubagentSkillPaths,
   buildPiPromptArgs,
   formatWidgetRightLabel,
   observeRunningSubagent,
@@ -1063,6 +1118,7 @@ async function launchSubagent(
     surface?: string;
     forkFromEntryId?: string;
     parentBranch?: SessionEntry[];
+    skillCommands?: SkillCommand[];
   },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
@@ -1257,6 +1313,16 @@ async function launchSubagent(
   const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, completionMode);
   if (toolAllowlist) {
     parts.push("--tools", shellEscape(toolAllowlist));
+  }
+
+  const skillPaths = resolveSubagentSkillPaths({
+    availableSkills: agentDefs?.availableSkills,
+    effectiveSkills,
+    commands: options?.skillCommands ?? [],
+  });
+  if (skillPaths) {
+    parts.push("--no-skills");
+    for (const skillPath of skillPaths) parts.push("--skill", shellEscape(skillPath));
   }
 
   // Build env prefix: denied tools + subagent identity + config dir propagation
@@ -1528,7 +1594,10 @@ async function startManagedSubagent(
   ctx: ExtensionContext,
   options?: { forkFromEntryId?: string; parentBranch?: SessionEntry[] },
 ): Promise<RunningSubagent> {
-  const running = await launchSubagent(params, ctx, options);
+  const running = await launchSubagent(params, ctx, {
+    ...options,
+    skillCommands: pi.getCommands(),
+  });
 
   // Create a separate AbortController for the watcher
   // (the initiating command/tool signal completes when it returns)

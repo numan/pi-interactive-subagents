@@ -370,6 +370,7 @@ You are a specialized agent that does X...
 | `thinking`    | string  | Thinking level: `minimal`, `medium`, `high`                                                                                                                                                                                                                                 |
 | `tools`       | string  | Comma-separated Pi tool allowlist, including extension tools. In task mode, child control tools (`caller_ping`, `subagent_done`, `subagent_wait`) are added automatically.                                                                                                                                                                             |
 | `skills`      | string  | Comma-separated skill names to auto-load                                                                                                                                                                                                                                    |
+| `available-skills` | string | Comma-separated skill names the child may load on demand, or `none`. Omit to let the child discover every skill. See [`available-skills`](#available-skills). |
 | `session-mode` | string | Default child-session mode: `standalone`, `lineage-only`, or `fork` |
 | `spawning`    | boolean | Set `false` to deny all subagent-spawning tools                                                                                                                                                                                                                             |
 | `deny-tools`  | string  | Comma-separated extension tool names to deny                                                                                                                                                                                                                                |
@@ -381,6 +382,35 @@ You are a specialized agent that does X...
 ---
 
 Discovery still resolves precedence before visibility filtering. If a project-local hidden agent has the same name as a visible global or bundled agent, the hidden project agent wins and the lower-precedence agent does not appear in `subagents_list`.
+
+### `available-skills`
+
+By default a child session discovers every installed skill, and Pi lists each
+one in the child's system prompt. Set `available-skills` to keep that list to
+the skills the role uses:
+
+```yaml
+---
+name: worker
+skills: test-driven-development
+available-skills: commit, testing-strategy
+---
+```
+
+The child then loads only:
+
+- the skills named in `available-skills`
+- the skills named in `skills`, which are still loaded in full at startup
+- project skills, such as those in `.pi/skills/` or `.agents/skills/`
+
+Use `available-skills: none` to list no skills beyond the last two groups.
+Names that are not installed are skipped.
+
+The parent session resolves skill names, so a child started with a different
+`cwd` gets the parent's project skills. If a skill named in `skills` cannot be
+located, the child falls back to discovering every skill. A resumed session
+discovers every skill again, because `subagent_resume` does not reapply agent
+frontmatter.
 
 ### `session-mode`
 
