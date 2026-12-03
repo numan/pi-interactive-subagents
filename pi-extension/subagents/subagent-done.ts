@@ -9,6 +9,7 @@ import { Type } from "@sinclair/typebox";
 import { writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 import { LOCAL_WAIT_GUIDANCE, PARENT_HELP_GUIDANCE, TASK_LIFECYCLE_GUIDANCE } from "./lifecycle-guidance.ts";
+import { createOsc7501Reporter, type Osc7501Reporter } from "./osc7501.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
   return agentStarted;
@@ -76,7 +77,12 @@ export function parseDeniedTools(rawValue: string | undefined): string[] {
     .filter(Boolean);
 }
 
-export default function (pi: ExtensionAPI) {
+const LIFECYCLE_CONTROL_TOOLS = new Set(["subagent_done", "subagent_wait", "caller_ping"]);
+
+function registerSubagentDone(
+  pi: ExtensionAPI,
+  options?: { oscReporter?: Osc7501Reporter },
+) {
   let toolNames: string[] = [];
   let denied: string[] = [];
   let expanded = false;
@@ -92,6 +98,12 @@ export default function (pi: ExtensionAPI) {
     runningChildId: process.env.PI_SUBAGENT_ID,
     activityFile: process.env.PI_SUBAGENT_ACTIVITY_FILE,
   });
+  const oscReporter =
+    options?.oscReporter ??
+    createOsc7501Reporter({
+      app: "pi",
+      title: subagentName || subagentAgent || undefined,
+    });
 
   function renderWidget(ctx: { ui: { setWidget: Function } }, _theme: any) {
     ctx.ui.setWidget(
@@ -157,6 +169,7 @@ export default function (pi: ExtensionAPI) {
       pi.appendEntry("subagent_lifecycle", { completionMode });
     }
     recorder.sessionStart();
+    oscReporter.report({ state: "idle", msg: "ready" });
     const tools = pi.getAllTools();
     toolNames = tools.map((t) => t.name).sort();
     denied = parseDeniedTools(deniedToolsValue);
@@ -175,6 +188,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", (event) => {
     recorder.beforeAgentStart();
+    oscReporter.report({ state: "working", msg: "thinking" });
     if (!taskMode) {
       return {
         systemPrompt: event.systemPrompt + "\n\nThis is a user-driven session, not a bounded delegated assignment. " +
@@ -190,12 +204,14 @@ export default function (pi: ExtensionAPI) {
     waitRequested = false;
     lastStopReason = undefined;
     recorder.agentStart();
+    oscReporter.report({ state: "working", msg: "thinking" });
   });
 
   pi.on("agent_end", (event, ctx) => {
     const messages = (event as any).messages as any[] | undefined;
     lastStopReason = messages?.findLast((message) => message?.role === "assistant")?.stopReason;
     if (exitRequested) return;
+    const errorInfo = findLatestAssistantError(messages);
     const shouldExit = autoExit && !waitRequested && shouldAutoExitOnAgentEnd(userTookOver, messages);
 
     if (shouldExit) {
@@ -204,7 +220,6 @@ export default function (pi: ExtensionAPI) {
       // can report a clear failure with the underlying error message.
       // Without this the parent would only see exit code 0 and a stale
       // assistant message, mistaking the crash for a successful completion.
-      const errorInfo = findLatestAssistantError(messages);
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
       if (errorInfo && sessionFile) {
         try {
@@ -222,12 +237,26 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
+      if (errorInfo) {
+        oscReporter.report({ state: "error", msg: errorInfo.errorMessage });
+      } else {
+        oscReporter.report({ state: "done", msg: "completed" });
+      }
       recorder.agentEndDone();
       ctx.shutdown();
       return;
     }
 
     recorder.agentEndWaiting();
+    if (!waitRequested) {
+      if (errorInfo) {
+        oscReporter.report({ state: "error", msg: errorInfo.errorMessage });
+      } else if (lastStopReason === "aborted") {
+        oscReporter.report({ state: "idle", msg: "interrupted" });
+      } else {
+        oscReporter.report({ state: "idle", msg: "waiting for input" });
+      }
+    }
     if (autoExit) {
       // Reset any recorded manual input marker. Auto-exit is decided by whether
       // the latest agent turn completed normally, not by who initiated it.
@@ -269,11 +298,19 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_execution_start", (event) => {
-    recorder.toolExecutionStart((event as any).toolCallId, (event as any).toolName);
+    const toolName = (event as any).toolName as string | undefined;
+    recorder.toolExecutionStart((event as any).toolCallId, toolName);
+    if (!exitRequested && !waitRequested && (!toolName || !LIFECYCLE_CONTROL_TOOLS.has(toolName))) {
+      oscReporter.report({ state: "working", msg: toolName ? `running ${toolName}` : "working" });
+    }
   });
 
   pi.on("tool_call", (event) => {
-    recorder.toolCall((event as any).toolCallId, (event as any).toolName);
+    const toolName = (event as any).toolName as string | undefined;
+    recorder.toolCall((event as any).toolCallId, toolName);
+    if (!exitRequested && !waitRequested && (!toolName || !LIFECYCLE_CONTROL_TOOLS.has(toolName))) {
+      oscReporter.report({ state: "working", msg: toolName ? `running ${toolName}` : "working" });
+    }
   });
 
   pi.on("tool_execution_update", (event) => {
@@ -285,11 +322,20 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_execution_end", (event) => {
-    recorder.toolExecutionEnd((event as any).toolCallId, (event as any).toolName);
+    const toolName = (event as any).toolName as string | undefined;
+    recorder.toolExecutionEnd((event as any).toolCallId, toolName);
+    if (!exitRequested && !waitRequested && (!toolName || !LIFECYCLE_CONTROL_TOOLS.has(toolName))) {
+      oscReporter.report({ state: "working", msg: "thinking" });
+    }
   });
 
   pi.on("session_shutdown", (event) => {
-    recorder.sessionShutdown((event as any).reason);
+    const reason = (event as any).reason as string | undefined;
+    recorder.sessionShutdown(reason);
+    const currentOscState = oscReporter.lastState();
+    if (reason === "quit" && currentOscState !== "done" && currentOscState !== "error") {
+      oscReporter.clear();
+    }
   });
 
   // Toggle expand/collapse with Ctrl+J
@@ -326,6 +372,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       recorder.callerPing();
+      oscReporter.report({ state: "blocked", kind: "question", msg: params.message });
       const exitData = {
         type: "ping" as const,
         name: process.env.PI_SUBAGENT_NAME ?? "subagent",
@@ -367,6 +414,7 @@ export default function (pi: ExtensionAPI) {
         writeFileSync(`${sessionFile}.exit`, JSON.stringify({ type: "done", ...handoff }));
       }
       exitRequested = true;
+      oscReporter.report({ state: "done", msg: summary || "completed" });
       recorder.subagentDone();
       ctx.shutdown();
       return {
@@ -392,6 +440,7 @@ export default function (pi: ExtensionAPI) {
       const reason = params.reason.trim();
       if (!reason) throw new Error("reason must not be blank");
       waitRequested = true;
+      oscReporter.report({ state: "blocked", kind: "question", msg: reason });
       return {
         content: [{ type: "text", text: `Session remains open: ${reason}` }],
         details: { reason },
@@ -400,3 +449,11 @@ export default function (pi: ExtensionAPI) {
     },
   });
 }
+
+export default function (pi: ExtensionAPI) {
+  registerSubagentDone(pi);
+}
+
+export const __subagentDoneTest__ = {
+  registerSubagentDone,
+};

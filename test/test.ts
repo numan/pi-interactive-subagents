@@ -41,6 +41,12 @@ import {
   __muxTest__,
 } from "../pi-extension/subagents/cmux.ts";
 import { isHerdrAvailable, __herdrTest__ } from "../pi-extension/subagents/herdr.ts";
+import { isRexAvailable, __rexTest__ } from "../pi-extension/subagents/rex.ts";
+import {
+  formatOsc7501,
+  shouldEmitOsc7501,
+  createOsc7501Reporter,
+} from "../pi-extension/subagents/osc7501.ts";
 import {
   advanceStatusState,
   capStatusLines,
@@ -63,6 +69,7 @@ import subagentDoneExtension, {
   shouldMarkUserTookOver,
   shouldAutoExitOnAgentEnd,
   findLatestAssistantError,
+  __subagentDoneTest__,
 } from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/cmux.ts";
 import { formatCallerPingResumeGuidance } from "../pi-extension/subagents/lifecycle-guidance.ts";
@@ -126,6 +133,7 @@ function createMockExtensionApi() {
       getAllTools() {
         return [];
       },
+      appendEntry() {},
     } as any,
   };
 }
@@ -3318,5 +3326,464 @@ describe("herdr.ts", () => {
         ["pane", "close", "w1:p2"],
       ]);
     });
+  });
+});
+
+describe("rex mux selection", () => {
+  it("prefers rex over inherited outer multiplexer environments while honoring explicit overrides", () => {
+    const available = new Set(["rex", "cmux", "tmux"]);
+    assert.equal(__muxTest__.selectMuxBackend(null, (backend) => available.has(backend)), "rex");
+    assert.equal(__muxTest__.selectMuxBackend("cmux", (backend) => available.has(backend)), "cmux");
+    assert.equal(__muxTest__.selectMuxBackend("rex", (backend) => available.has(backend)), "rex");
+  });
+
+  it("keeps herdr ahead of rex when running inside nested herdr", () => {
+    const available = new Set(["herdr", "rex"]);
+    assert.equal(__muxTest__.selectMuxBackend(null, (backend) => available.has(backend)), "herdr");
+    assert.equal(__muxTest__.selectMuxBackend("rex", (backend) => available.has(backend)), "rex");
+  });
+});
+
+describe("rex.ts", () => {
+  describe("resolveRexBinary and isRexAvailable", () => {
+    it("resolves rex from REX_BIN_DIR even when the path contains spaces", () => {
+      withTempDir((dir) => {
+        const binDir = join(dir, "Rex Server.app", "Contents", "MacOS");
+        mkdirSync(binDir, { recursive: true });
+        const fakeRex = join(binDir, "rex");
+        writeFileSync(fakeRex, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+        const resolved = __rexTest__.resolveRexBinary({ REX_BIN_DIR: binDir }, () => false);
+        assert.equal(resolved, fakeRex);
+      });
+    });
+
+    it("falls back to PATH lookup when REX_BIN_DIR is missing or invalid", () => {
+      assert.equal(__rexTest__.resolveRexBinary({ REX_BIN_DIR: "/nonexistent/rex/dir" }, () => true), "rex");
+      assert.equal(__rexTest__.resolveRexBinary({}, () => false), null);
+    });
+
+    it("requires REX_BLOCK context for availability", () => {
+      const previousBlock = process.env.REX_BLOCK;
+      delete process.env.REX_BLOCK;
+      try {
+        assert.equal(isRexAvailable(), false);
+      } finally {
+        restoreEnvVar("REX_BLOCK", previousBlock);
+      }
+    });
+  });
+
+  describe("rex response parsing and helpers", () => {
+    it("extracts the created block id from window new / split JSON", () => {
+      const output = JSON.stringify({
+        window_id: "window:01a23d6f-f31d-7509-adbb-45862b3e0f42",
+        block_ids: ["block:01a23d6f-f2f4-7d56-8174-283290dbb38e"],
+      });
+      assert.equal(
+        __rexTest__.extractRexCreatedBlockId(output, "window new"),
+        "block:01a23d6f-f2f4-7d56-8174-283290dbb38e",
+      );
+    });
+
+    it("throws on malformed or empty creation JSON", () => {
+      assert.throws(
+        () => __rexTest__.extractRexCreatedBlockId("not json", "split"),
+        /Unexpected rex split output/,
+      );
+      assert.throws(
+        () => __rexTest__.extractRexCreatedBlockId(JSON.stringify({ block_ids: [] }), "split"),
+        /Unexpected rex split output/,
+      );
+    });
+
+    it("extracts window_id from block inspect JSON", () => {
+      const output = JSON.stringify({
+        session_id: "session:1",
+        block: {
+          block_id: "block:1",
+          window_id: "window:9",
+        },
+      });
+      assert.equal(__rexTest__.extractRexWindowIdFromBlockInspect(output), "window:9");
+    });
+
+    it("extracts focused block id from window ls JSON", () => {
+      const output = JSON.stringify({
+        active_window_id: "window:2",
+        windows: [
+          { window_id: "window:1", focused_block_id: "block:a" },
+          { window_id: "window:2", focused_block_id: "block:b" },
+        ],
+      });
+      assert.equal(__rexTest__.extractRexFocusedBlockId(output), "block:b");
+      assert.equal(__rexTest__.extractRexFocusedBlockId("invalid"), null);
+    });
+
+    it("extracts block layout rect recursively from nested window ls JSON", () => {
+      const output = JSON.stringify({
+        active_window_id: "window:1",
+        windows: [
+          {
+            window_id: "window:1",
+            layers: [
+              {
+                kind: "tiled",
+                layout: {
+                  rect: [0, 0, 1, 1],
+                  children: [
+                    { rect: [0, 0, 0.5, 1], block_id: "block:left" },
+                    { rect: [0.5, 0, 0.5, 1], block_id: "block:right" },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      assert.deepEqual(__rexTest__.extractRexBlockRect(output, "block:left"), {
+        x: 0,
+        y: 0,
+        w: 0.5,
+        h: 1,
+      });
+      assert.deepEqual(__rexTest__.extractRexBlockRect(output, "block:right"), {
+        x: 0.5,
+        y: 0,
+        w: 0.5,
+        h: 1,
+      });
+      assert.equal(__rexTest__.extractRexBlockRect(output, "block:missing"), null);
+    });
+
+    it("maps split directions to rex --split values", () => {
+      assert.equal(__rexTest__.rexSplitDirection("left"), "left");
+      assert.equal(__rexTest__.rexSplitDirection("right"), "right");
+      assert.equal(__rexTest__.rexSplitDirection("up"), "above");
+      assert.equal(__rexTest__.rexSplitDirection("down"), "below");
+    });
+
+    it("tails captured screen lines without dropping the last line for trailing newlines", () => {
+      assert.equal(__rexTest__.tailCapturedLines("a\nb\nc\n", 2), "b\nc\n");
+      assert.equal(__rexTest__.tailCapturedLines("a\nb\nc", 2), "b\nc");
+      assert.equal(__rexTest__.tailCapturedLines("a\nb\n", 5), "a\nb\n");
+    });
+
+    it("parses rex block process RPC responses", () => {
+      assert.deepEqual(
+        __rexTest__.parseRexProcessInfo(
+          JSON.stringify({
+            last_exit: null,
+            foreground: { pid: 123, user_id: 501, name: "zsh", argv0: "-zsh" },
+          }),
+        ),
+        { foregroundCommand: "zsh", childExited: false, exitCode: null },
+      );
+
+      assert.deepEqual(
+        __rexTest__.parseRexProcessInfo(
+          JSON.stringify({
+            last_exit: { exit_code: 130, error: "exit status 130" },
+            foreground: null,
+          }),
+        ),
+        {
+          foregroundCommand: null,
+          childExited: true,
+          exitCode: 130,
+          error: "exit status 130",
+        },
+      );
+    });
+
+    it("checks idle shell state from rex block process output", () => {
+      const idleCheck = __rexTest__.createRexIdleShellCheck(
+        "block:1",
+        () => JSON.stringify({ last_exit: null, foreground: { name: "zsh" } }),
+        isIdleShellCommand,
+      );
+      assert.equal(idleCheck(), true);
+
+      const busyCheck = __rexTest__.createRexIdleShellCheck(
+        "block:1",
+        () => JSON.stringify({ last_exit: null, foreground: { name: "node" } }),
+        isIdleShellCommand,
+      );
+      assert.equal(busyCheck(), false);
+
+      const goneCheck = __rexTest__.createRexIdleShellCheck(
+        "block:1",
+        () => {
+          throw new Error("block not found");
+        },
+        isIdleShellCommand,
+      );
+      assert.equal(goneCheck(), true, "gone block should allow resend to surface surface-gone");
+    });
+
+    it("distinguishes deleted blocks from transient server failures", async () => {
+      assert.equal(
+        await __rexTest__.checkRexBlockMissingWithRunner("block:1", async (args) => {
+          if (args[0] === "block" && args[1] === "inspect") return JSON.stringify({ block: { block_id: "block:1" } });
+          throw new Error("unexpected");
+        }),
+        false,
+      );
+
+      assert.equal(
+        await __rexTest__.checkRexBlockMissingWithRunner("block:1", async (args) => {
+          if (args[0] === "block" && args[1] === "inspect") throw new Error("block not found");
+          if (args[0] === "block" && args[1] === "ls") return JSON.stringify({ blocks: [] });
+          throw new Error("unexpected");
+        }),
+        true,
+      );
+
+      assert.equal(
+        await __rexTest__.checkRexBlockMissingWithRunner("block:1", async () => {
+          throw new Error("connection refused");
+        }),
+        false,
+      );
+    });
+  });
+});
+
+describe("pollForExit closed-surface detection (cmux.ts)", () => {
+  it("returns reason=closed after consecutive missing-surface confirmations", async () => {
+    let reads = 0;
+    let missingChecks = 0;
+    const result = await __pollForExitTest__.pollForExitWithHooks(
+      "block:gone",
+      new AbortController().signal,
+      {
+        interval: 1,
+        readScreenAsync: async () => {
+          reads += 1;
+          throw new Error("block not found");
+        },
+        isSurfaceMissingAsync: async () => {
+          missingChecks += 1;
+          return true;
+        },
+      },
+    );
+
+    assert.deepEqual(result, { reason: "closed", exitCode: 1 });
+    assert.equal(reads, 2);
+    assert.equal(missingChecks, 2);
+  });
+
+  it("resets missing count when a transient error recovers", async () => {
+    let reads = 0;
+    const result = await __pollForExitTest__.pollForExitWithHooks(
+      "block:transient",
+      new AbortController().signal,
+      {
+        interval: 1,
+        readScreenAsync: async () => {
+          reads += 1;
+          if (reads === 1) throw new Error("temporary hiccup");
+          return "__SUBAGENT_DONE_0__";
+        },
+        isSurfaceMissingAsync: async () => true,
+      },
+    );
+
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+    assert.equal(reads, 2);
+  });
+});
+
+describe("OSC 7501 Program Status Protocol (osc7501.ts)", () => {
+  it("formats spec-compliant OSC 7501 sequences with Base64 title and msg", () => {
+    const seq = formatOsc7501({
+      state: "working",
+      app: "pi",
+      title: "Scout: Auth",
+      msg: "running bash",
+    });
+    const expectedTitle = Buffer.from("Scout: Auth", "utf8").toString("base64");
+    const expectedMsg = Buffer.from("running bash", "utf8").toString("base64");
+    assert.equal(seq, `\x1b]7501;state=working:app=pi:title=${expectedTitle}:msg=${expectedMsg}\x1b\\`);
+  });
+
+  it("emits kind only for blocked states and omits it otherwise", () => {
+    const blocked = formatOsc7501({ state: "blocked", kind: "question", app: "pi", msg: "Need approval" });
+    assert.match(blocked, /^\x1b\]7501;state=blocked:kind=question:app=pi:msg=/);
+
+    const working = formatOsc7501({ state: "working", kind: "question", app: "pi", msg: "Busy" });
+    assert.doesNotMatch(working, /kind=/);
+  });
+
+  it("strips control characters, sanitizes app, and stays within the 4096-byte hard limit", () => {
+    const seq = formatOsc7501({
+      state: "error",
+      app: "pi agent!@#",
+      title: "Line1\nLine2\t\x1b[31m",
+      msg: "A".repeat(4000) + "\r\n\x7f",
+    });
+    assert.ok(Buffer.byteLength(seq, "utf8") <= 4096);
+    assert.match(seq, /app=piagent:/);
+
+    const titleMatch = seq.match(/title=([A-Za-z0-9+/=]+)/);
+    const msgMatch = seq.match(/msg=([A-Za-z0-9+/=]+)/);
+    assert.ok(titleMatch && msgMatch);
+    const decodedTitle = Buffer.from(titleMatch[1], "base64").toString("utf8");
+    const decodedMsg = Buffer.from(msgMatch[1], "base64").toString("utf8");
+    assert.doesNotMatch(decodedTitle, /[\x00-\x1f\x7f\x80-\x9f]/);
+    assert.doesNotMatch(decodedMsg, /[\x00-\x1f\x7f\x80-\x9f]/);
+    assert.ok(Buffer.byteLength(decodedMsg, "utf8") <= 2048);
+  });
+
+  it("formats clear without extra fields", () => {
+    assert.equal(formatOsc7501({ state: "clear" }), "\x1b]7501;state=clear\x1b\\");
+  });
+
+  it("only enables emission on a TTY when Rex or explicit opt-in is active", () => {
+    assert.equal(shouldEmitOsc7501({ REX_BLOCK: "block:1" }, { isTTY: true }), true);
+    assert.equal(shouldEmitOsc7501({ REX_BLOCK: "block:1" }, { isTTY: false }), false);
+    assert.equal(shouldEmitOsc7501({ REX_BLOCK: "block:1", PI_SUBAGENT_OSC_STATUS: "0" }, { isTTY: true }), false);
+    assert.equal(shouldEmitOsc7501({ PI_SUBAGENT_OSC_STATUS: "1" }, { isTTY: true }), true);
+    assert.equal(shouldEmitOsc7501({ PI_SUBAGENT_OSC_STATUS: "1" }, { isTTY: false }), false);
+    assert.equal(shouldEmitOsc7501({}, { isTTY: true }), false);
+  });
+
+  it("deduplicates identical consecutive reports", () => {
+    const writes: string[] = [];
+    const reporter = createOsc7501Reporter({
+      enabled: true,
+      app: "pi",
+      title: "Worker",
+      write: (chunk) => {
+        writes.push(chunk);
+      },
+    });
+    reporter.report({ state: "working", msg: "thinking" });
+    reporter.report({ state: "working", msg: "thinking" });
+    reporter.report({ state: "working", msg: "running bash" });
+    reporter.clear();
+    reporter.clear();
+
+    assert.equal(writes.length, 3);
+    assert.equal(writes[2], "\x1b]7501;state=clear\x1b\\");
+  });
+
+  it("emits OSC 7501 transitions across subagent-done.ts lifecycle events", async () => {
+    const dir = createTestDir();
+    const sessionFile = join(dir, "child.jsonl");
+    const savedSession = process.env.PI_SUBAGENT_SESSION;
+    const savedAutoExit = process.env.PI_SUBAGENT_AUTO_EXIT;
+    const savedMode = process.env.PI_SUBAGENT_COMPLETION_MODE;
+    const savedName = process.env.PI_SUBAGENT_NAME;
+    process.env.PI_SUBAGENT_SESSION = sessionFile;
+    process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+    process.env.PI_SUBAGENT_COMPLETION_MODE = "task";
+    process.env.PI_SUBAGENT_NAME = "Worker";
+
+    const writes: string[] = [];
+    const mock = createMockExtensionApi();
+    const ctx = {
+      shutdown() {},
+      hasPendingMessages: () => false,
+      ui: { setWidget() {} },
+    };
+
+    try {
+      __subagentDoneTest__.registerSubagentDone(mock.api, {
+        oscReporter: createOsc7501Reporter({
+          enabled: true,
+          app: "pi",
+          title: "Worker",
+          write: (chunk) => writes.push(chunk),
+        }),
+      });
+      const fire = async (event: string, data: any = {}) => {
+        for (const handler of mock.registeredEvents.get(event) ?? []) await handler(data, ctx);
+      };
+      const tool = (name: string) => mock.registeredTools.find((t) => t.name === name)!;
+
+      await fire("session_start");
+      await fire("agent_start");
+      await fire("tool_execution_start", { toolCallId: "t1", toolName: "bash" });
+      await fire("tool_execution_end", { toolCallId: "t1", toolName: "bash" });
+      await tool("subagent_wait").execute("w1", { reason: "Waiting on user confirmation" }, undefined, undefined, ctx);
+      await fire("agent_end", { messages: [{ role: "assistant", stopReason: "toolUse" }] });
+      await fire("agent_start");
+      await tool("subagent_done").execute("d1", { summary: "All checks passed." }, undefined, undefined, ctx);
+      await fire("session_shutdown", { reason: "quit" });
+
+      assert.match(writes[0], /state=idle:/);
+      assert.match(writes[1], /state=working:/);
+      assert.match(writes[2], /state=working:/);
+      assert.ok(Buffer.from(writes[2].match(/msg=([A-Za-z0-9+/=]+)/)![1], "base64").toString("utf8").includes("bash"));
+      assert.match(writes[3], /state=working:/);
+      assert.match(writes[4], /state=blocked:kind=question:/);
+      assert.match(writes[5], /state=working:/);
+      assert.match(writes[6], /state=done:/);
+      assert.equal(writes.length, 7, "done status should persist on shutdown instead of being cleared");
+    } finally {
+      restoreEnvVar("PI_SUBAGENT_SESSION", savedSession);
+      restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", savedAutoExit);
+      restoreEnvVar("PI_SUBAGENT_COMPLETION_MODE", savedMode);
+      restoreEnvVar("PI_SUBAGENT_NAME", savedName);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits error/blocked on provider errors and caller_ping, and clears non-terminal state on quit", async () => {
+    const dir = createTestDir();
+    const sessionFile = join(dir, "child.jsonl");
+    const savedSession = process.env.PI_SUBAGENT_SESSION;
+    const savedAutoExit = process.env.PI_SUBAGENT_AUTO_EXIT;
+    const savedMode = process.env.PI_SUBAGENT_COMPLETION_MODE;
+    process.env.PI_SUBAGENT_SESSION = sessionFile;
+    process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+    process.env.PI_SUBAGENT_COMPLETION_MODE = "task";
+
+    const writes: string[] = [];
+    const mock = createMockExtensionApi();
+    const ctx = {
+      shutdown() {},
+      hasPendingMessages: () => false,
+      ui: { setWidget() {} },
+    };
+
+    try {
+      __subagentDoneTest__.registerSubagentDone(mock.api, {
+        oscReporter: createOsc7501Reporter({
+          enabled: true,
+          app: "pi",
+          title: "Scout",
+          write: (chunk) => writes.push(chunk),
+        }),
+      });
+      const fire = async (event: string, data: any = {}) => {
+        for (const handler of mock.registeredEvents.get(event) ?? []) await handler(data, ctx);
+      };
+      const tool = (name: string) => mock.registeredTools.find((t) => t.name === name)!;
+
+      await fire("agent_start");
+      await fire("agent_end", {
+        messages: [{ role: "assistant", stopReason: "error", errorMessage: "Overloaded 529" }],
+      });
+      await fire("agent_start");
+      await fire("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+      await fire("session_shutdown", { reason: "quit" });
+      await tool("caller_ping").execute("p1", { message: "Need API key" }, undefined, undefined, ctx);
+
+      assert.match(writes[0], /state=working:/);
+      assert.match(writes[1], /state=error:/);
+      assert.ok(Buffer.from(writes[1].match(/msg=([A-Za-z0-9+/=]+)/)![1], "base64").toString("utf8").includes("Overloaded 529"));
+      assert.match(writes[2], /state=working:/);
+      assert.match(writes[3], /state=idle:/);
+      assert.equal(writes[4], "\x1b]7501;state=clear\x1b\\");
+      assert.match(writes[5], /state=blocked:kind=question:/);
+    } finally {
+      restoreEnvVar("PI_SUBAGENT_SESSION", savedSession);
+      restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", savedAutoExit);
+      restoreEnvVar("PI_SUBAGENT_COMPLETION_MODE", savedMode);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -14,13 +14,27 @@ import {
   renameHerdrWorkspace,
   isHerdrAvailable,
 } from "./herdr.ts";
+import {
+  createRexSurface,
+  createRexSurfaceSplit,
+  readRexScreen,
+  readRexScreenAsync,
+  sendRexCommand,
+  sendRexEscape,
+  closeRexSurface,
+  renameRexTab,
+  renameRexWorkspace,
+  isRexAvailable,
+  rexBlockIdleShellCheck,
+  isRexBlockMissingAsync,
+} from "./rex.ts";
 import { basename, dirname, join } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm" | "herdr";
+export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm" | "herdr" | "rex";
 
-const AUTO_BACKEND_ORDER: readonly MuxBackend[] = ["herdr", "cmux", "tmux", "zellij", "wezterm"];
+const AUTO_BACKEND_ORDER: readonly MuxBackend[] = ["herdr", "rex", "cmux", "tmux", "zellij", "wezterm"];
 
 const commandAvailability = new Map<string, boolean>();
 
@@ -57,7 +71,7 @@ function hasCommand(command: string): boolean {
 
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (["cmux", "tmux", "zellij", "wezterm", "herdr"].includes(pref)) return pref as MuxBackend;
+  if (["cmux", "tmux", "zellij", "wezterm", "herdr", "rex"].includes(pref)) return pref as MuxBackend;
   return null;
 }
 
@@ -95,6 +109,7 @@ export function isWezTermAvailable(): boolean {
 
 function isBackendAvailable(backend: MuxBackend): boolean {
   if (backend === "herdr") return isHerdrAvailable();
+  if (backend === "rex") return isRexAvailable();
   if (backend === "cmux") return isCmuxRuntimeAvailable();
   if (backend === "tmux") return isTmuxRuntimeAvailable();
   if (backend === "zellij") return isZellijRuntimeAvailable();
@@ -137,7 +152,10 @@ export function muxSetupHint(): string {
   if (pref === "herdr") {
     return "Start pi inside herdr (`herdr`, then run `pi`).";
   }
-  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), WezTerm, or herdr (`herdr`, then run `pi`).";
+  if (pref === "rex") {
+    return "Start pi inside Rex (`rex`, then run `pi`).";
+  }
+  return "Start pi inside Rex, cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), WezTerm, or herdr (`herdr`, then run `pi`).";
 }
 
 function requireMuxBackend(): MuxBackend {
@@ -774,15 +792,19 @@ function createCmuxSplitSurface(
  * tabs to that same pane (avoiding ever-narrower splits).
  * For zellij: chooses a tab-aware tiled or stacked placement.
  * For tmux/wezterm: falls back to split behavior.
- * For herdr: creates a background tab.
+ * For herdr/rex: creates a background tab/window.
  *
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `w1:p2` in herdr).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `w1:p2` in herdr, `block:<uuid>` in rex).
  */
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
 
   if (backend === "herdr") {
     return createHerdrSurface(name);
+  }
+
+  if (backend === "rex") {
+    return createRexSurface(name);
   }
 
   if (backend === "cmux" && cmuxSubagentPane) {
@@ -841,7 +863,7 @@ function createSurfaceInPane(name: string, pane: string): string {
 
 /**
  * Create a new split in the given direction from an optional source pane.
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `w1:p2` in herdr).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `w1:p2` in herdr, `block:<uuid>` in rex).
  */
 export function createSurfaceSplit(
   name: string,
@@ -852,6 +874,10 @@ export function createSurfaceSplit(
 
   if (backend === "herdr") {
     return createHerdrSurfaceSplit(name, direction, fromSurface);
+  }
+
+  if (backend === "rex") {
+    return createRexSurfaceSplit(name, direction, fromSurface);
   }
 
   if (backend === "cmux") {
@@ -981,6 +1007,11 @@ export function renameCurrentTab(title: string): void {
     return;
   }
 
+  if (backend === "rex") {
+    renameRexTab(title);
+    return;
+  }
+
   // zellij: rename the agent's own pane, not the whole tab. In multi-pane layouts,
   // rename-tab clobbers the user's tab title whenever a subagent starts or /plan runs.
   // Closes #21.
@@ -1041,6 +1072,11 @@ export function renameWorkspace(title: string): void {
     return;
   }
 
+  if (backend === "rex") {
+    renameRexWorkspace(title);
+    return;
+  }
+
   // Skip session rename for zellij. rename-session renames the socket file
   // but the ZELLIJ_SESSION_NAME env var in the parent process keeps the old
   // name, so all subsequent `zellij action ...` CLI calls fail with
@@ -1083,6 +1119,11 @@ export function sendCommand(surface: string, command: string): void {
     return;
   }
 
+  if (backend === "rex") {
+    sendRexCommand(surface, command);
+    return;
+  }
+
   zellijActionSync(["write-chars", command], surface);
   zellijActionSync(["write", "13"], surface);
 }
@@ -1112,6 +1153,11 @@ export function sendEscape(surface: string): void {
 
   if (backend === "herdr") {
     sendHerdrEscape(surface);
+    return;
+  }
+
+  if (backend === "rex") {
+    sendRexEscape(surface);
     return;
   }
 
@@ -1358,7 +1404,12 @@ export function sendLongCommand(
       {
         markerExists: () => existsSync(markerPath),
         resend: () => sendCommand(surface, launchLine),
-        shouldResend: backend === "tmux" ? tmuxPaneIdleShellCheck(surface) : undefined,
+        shouldResend:
+          backend === "tmux"
+            ? tmuxPaneIdleShellCheck(surface)
+            : backend === "rex"
+              ? rexBlockIdleShellCheck(surface, isIdleShellCommand)
+              : undefined,
       },
       { signal: verify.signal, scheduleMs: verify.scheduleMs },
     )
@@ -1404,6 +1455,10 @@ export function readScreen(surface: string, lines = 50): string {
 
   if (backend === "herdr") {
     return readHerdrScreen(surface, lines);
+  }
+
+  if (backend === "rex") {
+    return readRexScreen(surface, lines);
   }
 
   // Zellij 0.44+: use --pane-id flag + stdout instead of env var + temp file.
@@ -1455,6 +1510,10 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
     return readHerdrScreenAsync(surface, lines);
   }
 
+  if (backend === "rex") {
+    return readRexScreenAsync(surface, lines);
+  }
+
   // Zellij 0.44+: use --pane-id flag + stdout instead of env var + temp file.
   const paneId = zellijPaneId(surface);
   const { stdout } = await execFileAsync(
@@ -1495,12 +1554,17 @@ export function closeSurface(surface: string): void {
     return;
   }
 
+  if (backend === "rex") {
+    closeRexSurface(surface);
+    return;
+  }
+
   zellijActionSync(["close-pane"], surface);
 }
 
 export interface PollResult {
   /** How the subagent exited */
-  reason: "done" | "ping" | "sentinel" | "error";
+  reason: "done" | "ping" | "sentinel" | "error" | "closed";
   /** Shell exit code (from sentinel). 0 for file-based exits. */
   exitCode: number;
   /** Explicit handoff supplied by subagent_done, available before transcript flush. */
@@ -1535,24 +1599,25 @@ function interpretExitSidecar(data: any): PollResult {
   return { reason: "done", exitCode: 0, ...(summary ? { summary } : {}) };
 }
 
-export const __pollForExitTest__ = { interpretExitSidecar };
+interface PollForExitHooks {
+  interval: number;
+  sessionFile?: string;
+  sentinelFile?: string;
+  onTick?: (elapsed: number) => void;
+  readScreenAsync?: (surface: string, lines: number) => Promise<string>;
+  isSurfaceMissingAsync?: (surface: string) => Promise<boolean>;
+}
 
-/**
- * Poll until the subagent exits. Checks for a `.exit` sidecar file first
- * (written by subagent_done / caller_ping), falling back to the terminal
- * sentinel for crash detection.
- */
-export async function pollForExit(
+const MISSING_SURFACE_CONFIRMATIONS = 2;
+
+async function pollForExitWithHooks(
   surface: string,
   signal: AbortSignal,
-  options: {
-    interval: number;
-    sessionFile?: string;
-    sentinelFile?: string;
-    onTick?: (elapsed: number) => void;
-  },
+  options: PollForExitHooks,
 ): Promise<PollResult> {
   const start = Date.now();
+  const readScreenFn = options.readScreenAsync ?? readScreenAsync;
+  let consecutiveMissing = 0;
 
   for (;;) {
     if (signal.aborted) {
@@ -1582,13 +1647,14 @@ export async function pollForExit(
 
     // Slow path: read terminal screen for sentinel (crash detection)
     try {
-      const screen = await readScreenAsync(surface, 5);
+      const screen = await readScreenFn(surface, 5);
+      consecutiveMissing = 0;
       const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
       if (match) {
         return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
       }
     } catch {
-      // Surface may have been destroyed — check if .exit file appeared in the meantime
+      // Surface may have been destroyed — check if .exit or sentinel file appeared in the meantime
       if (options.sessionFile) {
         try {
           const exitFile = `${options.sessionFile}.exit`;
@@ -1598,6 +1664,30 @@ export async function pollForExit(
             return interpretExitSidecar(data);
           }
         } catch {}
+      }
+      if (options.sentinelFile) {
+        try {
+          if (existsSync(options.sentinelFile)) {
+            return { reason: "sentinel", exitCode: 0 };
+          }
+        } catch {}
+      }
+
+      if (options.isSurfaceMissingAsync) {
+        let missing = false;
+        try {
+          missing = await options.isSurfaceMissingAsync(surface);
+        } catch {
+          missing = false;
+        }
+        if (missing) {
+          consecutiveMissing += 1;
+          if (consecutiveMissing >= MISSING_SURFACE_CONFIRMATIONS) {
+            return { reason: "closed", exitCode: 1 };
+          }
+        } else {
+          consecutiveMissing = 0;
+        }
       }
     }
 
@@ -1617,4 +1707,28 @@ export async function pollForExit(
       signal.addEventListener("abort", onAbort, { once: true });
     });
   }
+}
+
+export const __pollForExitTest__ = { interpretExitSidecar, pollForExitWithHooks };
+
+/**
+ * Poll until the subagent exits. Checks for a `.exit` sidecar file first
+ * (written by subagent_done / caller_ping), falling back to the terminal
+ * sentinel for crash detection.
+ */
+export async function pollForExit(
+  surface: string,
+  signal: AbortSignal,
+  options: {
+    interval: number;
+    sessionFile?: string;
+    sentinelFile?: string;
+    onTick?: (elapsed: number) => void;
+  },
+): Promise<PollResult> {
+  const isSurfaceMissingAsync = getMuxBackend() === "rex" ? isRexBlockMissingAsync : undefined;
+  return pollForExitWithHooks(surface, signal, {
+    ...options,
+    isSurfaceMissingAsync,
+  });
 }

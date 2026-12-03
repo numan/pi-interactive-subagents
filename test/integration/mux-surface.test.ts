@@ -6,6 +6,7 @@
  * No LLM calls — fast and free.
  *
  * Run inside a supported multiplexer:
+ *   rex                   # inside Rex, run: npm run test:integration
  *   herdr                 # then run: npm run test:integration
  *   cmux bash -c 'npm run test:integration'
  *   tmux new 'npm run test:integration'
@@ -14,6 +15,7 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { unlinkSync } from "node:fs";
+import { formatOsc7501 } from "../../pi-extension/subagents/osc7501.ts";
 import {
   getAvailableBackends,
   setBackend,
@@ -26,6 +28,9 @@ import {
   getFocusedSurface,
   getSurfacePane,
   getHerdrPaneRect,
+  getRexBlockRect,
+  getRexProgramStatus,
+  isRexBlockMissingAsync,
   waitForFocusedSurface,
   untrackSurface,
   sendCommand,
@@ -47,7 +52,7 @@ const backends = getAvailableBackends();
 
 if (backends.length === 0) {
   console.log("⚠️  No mux backend available — skipping mux-surface integration tests");
-  console.log("   Run inside herdr, cmux, tmux, zellij, or WezTerm to enable these tests.");
+  console.log("   Run inside Rex, herdr, cmux, tmux, zellij, or WezTerm to enable these tests.");
 }
 
 for (const backend of backends) {
@@ -146,6 +151,81 @@ for (const backend of backends) {
           closeSurface(surface);
           untrackSurface(env, surface);
         }
+      });
+    }
+
+    if (backend === "rex") {
+      it("creates an explicit split from the requested parent block", async () => {
+        const surface = createTrackedSurfaceSplit(
+          env,
+          "rex-split-test",
+          "right",
+          process.env.REX_BLOCK,
+        );
+        await sleep(SHELL_READY_DELAY_MS);
+
+        const marker = uniqueId();
+        sendCommand(surface, `echo "REX_SPLIT_${marker}"`);
+        await waitForScreen(surface, new RegExp(`REX_SPLIT_${marker}`), 10_000, 50);
+
+        closeSurface(surface);
+        untrackSurface(env, surface);
+      });
+
+      it("honors left and up split placement", () => {
+        const parent = process.env.REX_BLOCK;
+        assert.ok(parent, "Expected REX_BLOCK");
+
+        for (const direction of ["left", "up"] as const) {
+          const surface = createTrackedSurfaceSplit(env, `rex-${direction}-test`, direction, parent);
+          const childRect = getRexBlockRect(surface);
+          const parentRect = getRexBlockRect(parent);
+          assert.ok(childRect && parentRect, `Expected Rex layout for ${direction} split`);
+          assert.ok(
+            direction === "left" ? childRect.x < parentRect.x : childRect.y < parentRect.y,
+            `Expected child ${surface} ${direction} of parent ${parent}`,
+          );
+          closeSurface(surface);
+          untrackSurface(env, surface);
+        }
+      });
+
+      it("detects when a Rex block is closed", async () => {
+        const surface = createTrackedSurface(env, "rex-liveness-test");
+        assert.equal(await isRexBlockMissingAsync(surface), false);
+
+        closeSurface(surface);
+        untrackSurface(env, surface);
+        assert.equal(await isRexBlockMissingAsync(surface), true);
+      });
+
+      it("reports OSC 7501 program status into Rex server state", async () => {
+        const surface = createTrackedSurface(env, "rex-osc7501-test");
+        await sleep(SHELL_READY_DELAY_MS);
+
+        const sequence = formatOsc7501({
+          state: "blocked",
+          kind: "question",
+          app: "pi",
+          title: "RexSubagent",
+          msg: "waiting on parent",
+        });
+        const script =
+          `process.stdout.write(${JSON.stringify(sequence)});` +
+          `console.log("OSC_SENT");` +
+          `setTimeout(() => process.exit(0), 5000);`;
+        sendLongCommand(surface, `node -e ${JSON.stringify(script)}`);
+        await waitForScreen(surface, /OSC_SENT/, 10_000, 50);
+
+        const records = getRexProgramStatus(surface);
+        const match = records.find((record) => record.app === "pi" && record.state === "blocked");
+        assert.ok(match, `Expected Rex program_status record for pi. Got: ${JSON.stringify(records)}`);
+        assert.equal(match.kind, "question");
+        assert.equal(match.title, "RexSubagent");
+        assert.equal(match.msg, "waiting on parent");
+
+        closeSurface(surface);
+        untrackSurface(env, surface);
       });
     }
 

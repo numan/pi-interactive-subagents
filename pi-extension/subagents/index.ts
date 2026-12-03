@@ -1488,16 +1488,21 @@ async function watchSubagent(
         } catch {}
       }
 
-      if (!summary) {
-        summary = readScreen(surface, 200)
-          .replace(/__SUBAGENT_DONE_\d+__/, "")
-          .trimEnd();
+      if (!summary && result.reason !== "closed") {
+        try {
+          summary = readScreen(surface, 200)
+            .replace(/__SUBAGENT_DONE_\d+__/, "")
+            .trimEnd();
+        } catch {}
       }
 
       if (!summary) {
-        summary = result.exitCode !== 0
-          ? `Claude Code exited with code ${result.exitCode}`
-          : "Claude Code exited without output";
+        summary =
+          result.reason === "closed"
+            ? "Claude Code pane was closed before completion."
+            : result.exitCode !== 0
+              ? `Claude Code exited with code ${result.exitCode}`
+              : "Claude Code exited without output";
       }
 
       // Copy Claude session transcript
@@ -1508,7 +1513,11 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      closeSurface(surface);
+      if (result.reason !== "closed") {
+        try {
+          closeSurface(surface);
+        } catch {}
+      }
       runningSubagents.delete(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
@@ -1516,27 +1525,30 @@ async function watchSubagent(
 
     // Prefer the explicit handoff; the sidecar may arrive before the tool
     // result is flushed to the transcript. Resumes only inspect new entries.
+    const fallbackSummary =
+      result.reason === "closed"
+        ? "Sub-agent pane was closed before completion."
+        : result.errorMessage
+          ? `Subagent error: ${result.errorMessage}`
+          : result.exitCode !== 0
+            ? `Sub-agent exited with code ${result.exitCode}`
+            : "Sub-agent exited without output";
+
     let summary: string;
     if (result.summary) {
       summary = result.summary;
     } else if (existsSync(sessionFile)) {
       const allEntries = getNewEntries(sessionFile, afterLine);
-      summary =
-        findLastAssistantMessage(allEntries) ??
-        (result.errorMessage
-          ? `Subagent error: ${result.errorMessage}`
-          : result.exitCode !== 0
-            ? `Sub-agent exited with code ${result.exitCode}`
-            : "Sub-agent exited without output");
+      summary = findLastAssistantMessage(allEntries) ?? fallbackSummary;
     } else {
-      summary = result.errorMessage
-        ? `Subagent error: ${result.errorMessage}`
-        : result.exitCode !== 0
-          ? `Sub-agent exited with code ${result.exitCode}`
-          : "Sub-agent exited without output";
+      summary = fallbackSummary;
     }
 
-    closeSurface(surface);
+    if (result.reason !== "closed") {
+      try {
+        closeSurface(surface);
+      } catch {}
+    }
     runningSubagents.delete(running.id);
 
     return {

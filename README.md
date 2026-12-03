@@ -31,6 +31,7 @@ pi install git:github.com/HazAT/pi-interactive-subagents
 
 Supported multiplexers:
 
+- [Rex](https://www.superlogical.com/rex) (native terminal and multiplexer with OSC 7501 program status support)
 - [cmux](https://github.com/manaflow-ai/cmux)
 - [tmux](https://github.com/tmux/tmux)
 - [zellij](https://zellij.dev)
@@ -40,6 +41,9 @@ Supported multiplexers:
 Start pi inside one of them:
 
 ```bash
+# inside Rex — just run pi
+pi
+# or
 cmux pi
 # or
 tmux new -A -s pi 'pi'
@@ -51,7 +55,7 @@ zellij --session pi   # then run: pi
 herdr                 # then run: pi
 ```
 
-Herdr takes precedence when an outer terminal or multiplexer leaves its environment variables in the Herdr pane. Optional: set `PI_SUBAGENT_MUX=herdr|cmux|tmux|zellij|wezterm` to force a specific backend.
+Herdr and Rex take precedence when an outer terminal or multiplexer leaves its environment variables in the pane. Optional: set `PI_SUBAGENT_MUX=herdr|rex|cmux|tmux|zellij|wezterm` to force a specific backend.
 
 If your shell startup is slow and subagent commands sometimes get dropped before the prompt is ready, set `PI_SUBAGENT_SHELL_READY_DELAY_MS` to a higher value (defaults to `500`):
 
@@ -59,7 +63,9 @@ If your shell startup is slow and subagent commands sometimes get dropped before
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500
 ```
 
-Subagent panes are created without stealing keyboard focus (cmux, tmux, herdr). Launch commands target child surfaces by explicit ID, so focus and command delivery are independent. Note: the `interactive` option controls parent status notifications, not terminal focus.
+Subagent panes are created without stealing keyboard focus (rex, cmux, tmux, herdr). Launch commands target child surfaces by explicit ID, so focus and command delivery are independent. Note: the `interactive` option controls parent status notifications, not terminal focus.
+
+Inside Rex (or any OSC 7501-compatible terminal when `PI_SUBAGENT_OSC_STATUS=1`), Pi subagents also emit Program Status Protocol (`OSC 7501`) updates (`working`, `blocked`, `idle`, `done`, `error`) so tab bars and session pickers reflect live subagent state natively. Set `PI_SUBAGENT_OSC_STATUS=0` to disable.
 
 ## What's Included
 
@@ -575,6 +581,7 @@ Every sub-agent session displays a compact tools widget showing available and de
 
 - [pi](https://github.com/badlogic/pi-mono) — the coding agent
 - One supported multiplexer:
+  - [Rex](https://www.superlogical.com/rex)
   - [herdr](https://herdr.dev)
   - [cmux](https://github.com/manaflow-ai/cmux)
   - [tmux](https://github.com/tmux/tmux)
@@ -582,6 +589,8 @@ Every sub-agent session displays a compact tools widget showing available and de
   - [WezTerm](https://wezfurlong.org/wezterm/)
 
 ```bash
+# inside Rex — just run: pi
+# or
 herdr                 # then run: pi
 # or
 cmux pi
@@ -596,7 +605,7 @@ zellij --session pi   # then run: pi
 Optional backend override:
 
 ```bash
-export PI_SUBAGENT_MUX=herdr   # or cmux, tmux, zellij, wezterm
+export PI_SUBAGENT_MUX=rex     # or herdr, cmux, tmux, zellij, wezterm
 ```
 
 ---

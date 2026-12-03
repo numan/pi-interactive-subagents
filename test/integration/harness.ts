@@ -37,6 +37,13 @@ import {
   parseCmuxPaneRefForSurfaceFromJson,
   type MuxBackend,
 } from "../../pi-extension/subagents/cmux.ts";
+import {
+  focusRexSurface,
+  getRexFocusedBlockId,
+  getRexBlockRect,
+  getRexProgramStatus,
+  isRexBlockMissingAsync,
+} from "../../pi-extension/subagents/rex.ts";
 
 // Re-export mux primitives for tests
 export {
@@ -49,6 +56,9 @@ export {
   closeSurface,
   sendEscape,
   shellEscape,
+  getRexBlockRect,
+  getRexProgramStatus,
+  isRexBlockMissingAsync,
 };
 export type { MuxBackend };
 
@@ -93,7 +103,7 @@ export function getAvailableBackends(): MuxBackend[] {
   const backends: MuxBackend[] = [];
   const orig = process.env.PI_SUBAGENT_MUX;
 
-  for (const backend of ["cmux", "tmux", "zellij", "wezterm", "herdr"] as MuxBackend[]) {
+  for (const backend of ["cmux", "tmux", "zellij", "wezterm", "herdr", "rex"] as MuxBackend[]) {
     process.env.PI_SUBAGENT_MUX = backend;
     try {
       if (getMuxBackend() === backend) backends.push(backend);
@@ -139,6 +149,11 @@ export function focusSurface(backend: MuxBackend, surface: string): void {
     return;
   }
 
+  if (backend === "rex") {
+    focusRexSurface(surface);
+    return;
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -176,6 +191,10 @@ export function getFocusedSurface(backend: MuxBackend): string | null {
     }
   }
 
+  if (backend === "rex") {
+    return getRexFocusedBlockId();
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -188,6 +207,8 @@ export function getSurfacePane(backend: MuxBackend, surface: string): string | n
   if (backend === "tmux") return surface;
 
   if (backend === "herdr") return surface;
+
+  if (backend === "rex") return surface;
 
   throw new Error(`Pane lookup is not implemented for ${backend}`);
 }
